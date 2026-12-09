@@ -50,7 +50,7 @@ class FinalizeHint(unittest.TestCase):
         }, request_headers={
             "X-Reva-Session-Id": "ui-thread",
             "traceparent": f"00-{'a' * 32}-{'b' * 16}-01",
-            "X-Transaction-Token": "injected.by.interceptor",
+            "Txn-Token": "injected.by.interceptor",
         }))
         hint = from_envelope(env)
         self.assertTrue(hint.should_summarize)
@@ -62,7 +62,7 @@ class FinalizeHint(unittest.TestCase):
             "_reva": {"trace": "b" * 32, "thread": "t2", "summarize": False},
         }, request_headers={
             "traceparent": f"00-{'b' * 32}-{'c' * 16}-01",
-            "X-Transaction-Token": "txn",
+            "Txn-Token": "txn",
         }))
         self.assertFalse(from_envelope(env).should_summarize)
 
@@ -87,7 +87,7 @@ class FinalizeHint(unittest.TestCase):
         """Nested MCP RESPONSE: no session/thread key → not end of UI turn."""
         tp = f"00-{'e' * 32}-{'f' * 16}-01"
         env = parse_event(_mcp_response(
-            {"traceparent": tp, "X-Transaction-Token": "txn.jwt"},
+            {"traceparent": tp, "Txn-Token": "txn.jwt"},
             {"result": {"content": [{"type": "text", "text": "x"}]}}))
         self.assertFalse(from_envelope(env).should_summarize)
 
@@ -105,7 +105,7 @@ class FinalizeHint(unittest.TestCase):
         tp = f"00-{'a' * 32}-{'b' * 16}-01"
         env = parse_event(_mcp_response(
             {"traceparent": tp, "X-Reva-Session-Id": "ui-chat",
-             "X-Transaction-Token": "minted.txn"},
+             "Txn-Token": "minted.txn"},
             {"result": {"content": [{"type": "text", "text": "done"}]}}))
         hint = from_envelope(env)
         self.assertTrue(hint.should_summarize)
@@ -113,7 +113,7 @@ class FinalizeHint(unittest.TestCase):
 
 
 class AssistantText(unittest.TestCase):
-    """The answer posted to /trace/summarize, from each response shape (the Kong plugin's cases)."""
+    """The answer posted to /trace/summarize, from each response shape."""
 
     def text(self, payload):
         return assistant_text(json.dumps(payload))

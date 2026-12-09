@@ -4,7 +4,7 @@ The gateway has already validated the bearer JWT, so its payload is decoded
 without re-verifying the signature. Nothing here ever logs a token.
 
 principal  the human (or the client, for a machine token): one claim, default `sub`.
-Agent subject on nested hops is derived by the RTG from X-Transaction-Token,
+Agent subject on nested hops is derived by the RTG from Txn-Token,
 not from a body field or X-Reva-Agent-Id header.
 """
 

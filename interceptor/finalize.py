@@ -235,7 +235,7 @@ def from_envelope(env: Envelope) -> FinalizeHint:
     Summarize at end of the UI chat turn (user → UI), not mid-trace nested hops.
     Entry is the session/thread key on the call (`X-Reva-Session-Id` /
     `X-Reva-Thread-Id`), or `_reva.summarize` when HTTP RESPONSE
-    has no gatewayRequest. Do **not** use X-Transaction-Token for this — that
+    has no gatewayRequest. Do **not** use Txn-Token for this — that
     only selects User vs token-derived subject on REQUEST.
     """
     payload = _response_payload(env)

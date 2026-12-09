@@ -39,7 +39,7 @@ from .trace import resolve_thread, resolve_trace, span_id
 from .util import canonical_json, sha256_hex
 
 PRINCIPAL_REASONS = {
-    "missing_authorization": "no bearer token and no X-Transaction-Token: attach "
+    "missing_authorization": "no bearer token and no Txn-Token: attach "
                              "the interceptor with passRequestHeaders=true and "
                              "send the user's JWT (and txn token on nested hops)",
     "invalid_authorization": "the Authorization bearer token is not a decodable JWT",
@@ -121,11 +121,12 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
 
     # ── who is acting (token-enrich: user JWT + txn token) ──────────────────
     # Entry (UI chat): User from the JWT. Nested hops: carry Authorization and
-    # X-Transaction-Token; RTG derives Agent + principal from the txn token
+    # Txn-Token; RTG derives Agent + principal from the txn token
     # (body omits subject/principal). AgentCore Runtime often never surfaces
     # Authorization on /invocations, so a nested hop may carry only the txn —
     # that is still valid.
-    txn_token = (env.headers.get("x-transaction-token")
+    txn_token = (env.headers.get("txn-token")
+                 or env.headers.get("x-transaction-token")
                  or env.headers.get("x-reva-token") or "").strip()
     if txn_token[:7].lower() == "bearer ":
         txn_token = txn_token[7:].strip()
@@ -133,7 +134,7 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
     if code == "missing_authorization" and txn_token:
         principal, groups, code = "", [], ""
         _log(event="warn", code="nested_txn_no_jwt",
-             reason="no Authorization on nested hop; evaluating from X-Transaction-Token only")
+             reason="no Authorization on nested hop; evaluating from Txn-Token only")
     if code:
         return _local_deny(env, cfg, code, PRINCIPAL_REASONS[code])
     # The thread is recorded on the first call of a turn only. A later hop carries the prior
@@ -163,8 +164,11 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
         _log(event="debug_request", body=body)
         if left_out:        # names and reasons only, never values
             _log(event="debug_context_left_out", pairs=left_out)
+    # Wait-mode retry: caller presents the prior ask's compact approval token.
+    approval_token = (env.headers.get("x-reva-approval-token") or "").strip()
     headers = request_headers(cfg, trace_id, span, thread_id,
-                              user_bearer=user_bearer, txn_token=txn_token)
+                              user_bearer=user_bearer, txn_token=txn_token,
+                              approval_token=approval_token)
     decision = evaluate(cfg, body, headers, _remaining_ms(context))
     if decision.status == 400 and pairs:
         # The RTG turns a whole request away when one context pair is outside what it reads.
@@ -184,10 +188,13 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
          action=call.action, resource=call.resource["id"],
          subjectType=("derived" if txn_token else "User"), subjectSource=subject_source,
          principalHash=sha256_hex(principal)[:12],
+         approvalRequired=bool(decision.approval),
          route=f"{env.transport}:{env.path}")
 
     if permitted:
-        out = respond.pass_request(env, txn_token=decision.token or None)
+        out = respond.pass_request(
+            env, txn_token=decision.token or None,
+            clear_approval_token=bool(approval_token))
         transform = (out.get("http") or out.get("mcp") or {})
         req = transform.get("transformedGatewayRequest") or {}
         hdrs = req.get("headers") or {}
@@ -201,7 +208,10 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
              txnInjected=bool(hdrs),
              outputKeys=sorted(out.keys()))
         return out
-    return respond.deny(env, cfg.deny_message, code, cfg.deny_status)
+    return respond.deny(env, cfg.deny_message, code, cfg.deny_status,
+                        approval=decision.approval,
+                        action=call.action,
+                        resource=str(call.resource.get("id") or ""))
 
 
 def _enforce(cfg: Settings, decision: Decision):

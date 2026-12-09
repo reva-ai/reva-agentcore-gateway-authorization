@@ -36,10 +36,16 @@ agent ──► AgentCore Gateway ──► [ this Lambda ] ──► target (MC
 For every request that reaches the gateway, the Lambda:
 
 1. works out **what is being called** from the shape of the payload (a tool, or an agent) and **who is calling**
-   (token enrich: user JWT on `Authorization`, and on nested hops the minted `X-Transaction-Token`);
+   (token enrich: user JWT on `Authorization`, and on nested hops the minted `Txn-Token`);
 2. asks the RTG, sending `traceparent` on every hop, and on the first call of a trace the thread id and `session.id`
    so the RTG can attach earlier turns (nested hops send the txn token instead; the RTG already has the thread);
 3. on an allow, lets the request through (and injects a minted txn token); on a deny, answers `403` itself.
+   A wait-mode `ask` (RTG `decision: false` with an `approvable` obligation that carries
+   `hitl.approval_token`) keeps that denial and surfaces `approval_required`, `approval_token`,
+   `token_id`, `expires_at`, `action`, `resource` and `ask_reason`, and sets response headers
+   `X-Reva-Approval-Token` and `X-Reva-Approval-Message`, so the caller can get a person's
+   approval and retry the same request with that token header. An obligation without a token
+   stays a plain deny.
 4. on the RESPONSE of the UI chat turn, best-effort POSTs `/trace/summarize` so later turns get `session.messages`.
 
 Hop history lives in the RTG. The interceptor sends `traceparent`, and on the first call the thread id and
@@ -302,7 +308,7 @@ hop, because agents send it on their nested tool calls as well.
 
 Every agent that calls through the gateway has to send a few things. See [what agents must send](#what-agents-must-send).
 The ones that matter most are the same `traceparent` on every call of a prompt, the user's JWT, and
-on nested hops the minted `X-Transaction-Token` (token enrich).
+on nested hops the minted `Txn-Token` (token enrich).
 
 ### 9. Check that it works
 
@@ -389,7 +395,9 @@ Good to know:
 | `Authorization: Bearer <user JWT>`, and `passRequestHeaders: true` on the gateway | yes on the UI entry hop; send on nested hops when the runtime forwards it | token enrich: RTG reads the user from the JWT (`REVA_USER_CLAIM`) |
 | the same W3C **`traceparent`** on every call of one prompt | yes | correlates hops so the RTG can attach earlier history. An OpenTelemetry-instrumented HTTP client normally propagates it; check yours |
 | a **session/thread id** on the UI chat turn: `X-Reva-Session-Id` (preferred), or `X-Reva-Thread-Id`, or A2A `contextId`, or `Mcp-Session-Id` | yes for multi-turn chat + summarize | links prompts of one chat. Only `X-Reva-Session-Id` / `X-Reva-Thread-Id` mark the entry RESPONSE for `/trace/summarize`. It is sent to the RTG on the first call only; nested hops (a txn token is present) send none. Without one, each prompt is its own chat |
-| `X-Transaction-Token` from the prior allow on nested hops | yes for nested hops | token enrich: RTG derives Agent subject from the token. Entry allow mints it via `X-Reva-Token-Request: transaction` |
+| `Txn-Token` from the prior allow on nested hops | yes for nested hops | token enrich: RTG derives Agent subject from the token. Inbound fallback order is `Txn-Token`, then `X-Transaction-Token`, then `X-Reva-Token` / `X-REVA-TOKEN`. Entry allow mints it via `X-Reva-Token-Request: transaction`; the interceptor injects `Txn-Token` + `X-REVA-TOKEN` on the request to the target. **Gateway target** `allowedRequestHeaders` and **Runtime** `requestHeaderAllowlist` must include those names or AgentCore drops them before the agent sees them |
+| `X-Reva-Approval-Token` when retrying a wait-mode ask | when retrying after an approval-required deny | Compact approval token from a prior ask refusal (also returned as this response header, and as `approval_token` / JSON-RPC `error.data.approval_token`). The interceptor forwards it to RTG and clears it before the upstream hop so the token is not passed on. A token is reusable until it expires. Gateway / Runtime allowlists must include `X-Reva-Approval-Token` for the retry to reach the interceptor. |
+| `X-Reva-Approval-Message` | (response only) | Obligation ask reason (`ask_details`) on a wait-mode deny, alongside `ask_reason` in the body / JSON-RPC `error.data`. Not sent on the retry. |
 | values a policy needs to see (countries, clients, ...) in the call: **tool arguments** for a tool call, the **`metadata`** of the request, message or parts for an agent call | only where a policy reads them | sent under their own names ([context variables](#context-variables)); `REVA_CONTEXT_MAP` renames chosen keys to the attributes a policy reads |
 | hop lists, conversation blocks, prior `session.messages`, turn numbers | **no** | kept by the RTG; the interceptor only sends `session.id` |
 
@@ -526,8 +534,7 @@ OpenAI/Bedrock calls never reach this Lambda.
 ### Context variables
 
 Besides the prompt, the interceptor sends name/value pairs from the request body to the RTG as `context`, so a
-policy can match on them, for example *refuse this tool when `priority` is `high`*. The rules are the Kong plugin's
-(2.1.0). Which fields are read depends on the call:
+policy can match on them, for example *refuse this tool when `priority` is `high`*. Which fields are read depends on the call:
 
 | Call | Read from | Sent under |
 |---|---|---|
@@ -564,7 +571,7 @@ them anything you do not want evaluated, or set `REVA_CONTEXT_FROM_BODY=false`.
 |---|---|
 | **principal** (`User`) | the bearer JWT's `REVA_USER_CLAIM` (default `sub`), when `Authorization` is present. |
 | **subject (UI entry hop)** | `User` from the JWT (body includes `subject` / `principal`), `transmission.role` is `user`. |
-| **subject (nested hop)** | derived by the RTG from `X-Transaction-Token` (body omits subject/principal and the thread id; `transmission.role` is the call's own, `agent` by default). Send the user JWT as well when the runtime forwards it (`Authorization` + txn). |
+| **subject (nested hop)** | derived by the RTG from `Txn-Token` (body omits subject/principal and the thread id; `transmission.role` is the call's own, `agent` by default). Send the user JWT as well when the runtime forwards it (`Authorization` + txn). |
 | **groups** | optional: the claim in `REVA_GROUPS_CLAIM` becomes `UserGroup` parents of the user (entry hop only). |
 
 The gateway has already validated the JWT, so it is decoded without re-verifying. Nested Agent identity
@@ -588,13 +595,19 @@ is, up to 16 KB.
 | RTG `403` with a verdict (a `decision` or `error_type` in the body), a `2xx` with `decision: false`, a `2xx` with no `decision: true`, or `401 USER_NOT_FOUND`/`USER_DISABLED` | **deny** (`REVA_MONITOR_MODE=true` logs it and passes) |
 | any other RTG `4xx` (the request is invalid) | **deny**, never fails open. A `400` on a request that carried context is first evaluated again without it |
 | RTG `401`/`404`/`408`/`413`/`424`/`425`/`429`/`5xx`, a `403` with no verdict (an edge or proxy refusing, not the RTG), timeout, unreachable | **deny**; **pass** if `REVA_FAIL_OPEN=true`. Transient faults are retried once inside the time the Lambda has left |
-| RTG `200` with `guardrails.outcome = conditional_allow` | **deny** (the gateway has no "ask"); `REVA_CONDITIONAL_ALLOW=allow` passes |
+| RTG `200` with `decision: false` and an `approvable` obligation that carries `hitl.approval_token` | **deny** with wait-mode approval fields (see below); `REVA_MONITOR_MODE=true` logs it and passes |
+| RTG `200` with `guardrails.outcome = conditional_allow` and no approval token | **deny** (legacy conditional without a wait-mode token); `REVA_CONDITIONAL_ALLOW=allow` passes |
 | the RTG token cannot be read from Secrets Manager (and none was read before) | **deny** with `token_unavailable`, never fails open: without the credential the RTG cannot be asked |
 | no user token, no principal claim, a malformed MCP body, a JSON-RPC batch containing `tools/call`, bad configuration, any internal error | **deny**, never fails open |
 
 A deny is HTTP `403` (`REVA_DENY_STATUS`). MCP and A2A calls get a JSON-RPC error whose `data.code` says why; a plain
-Runtime call gets `{"error": {"type": "permission_denied", "code": ..., "message": ...}}`. The caller sees only
+Runtime call gets `{"error": {"type": "permission_denied", "code": ..., "message": ...}}`. The caller sees
 `REVA_DENY_MESSAGE` and the code; the RTG's reason is in the Lambda log. Tokens, JWTs and headers are never logged.
+
+A wait-mode ask additionally returns `approval_required`, `approval_token`, `token_id`, `expires_at`,
+`action`, `resource` and `ask_reason` on the deny body (JSON-RPC puts them under `error.data`), and sets
+`X-Reva-Approval-Token` / `X-Reva-Approval-Message` on the response. After a person approves, retry the
+same call with `X-Reva-Approval-Token`. The token is reusable until it expires.
 
 | Code | Meaning |
 |---|---|
@@ -692,7 +705,7 @@ Everything is an environment variable.
 ## Example: renamed tools and a prefixed policy store
 
 A setup that follows the txn-token contract (a `traceparent`, the user's JWT, a thread id on the entry hop, and
-`X-Transaction-Token` on nested hops) needs only a mapping. Two things in this example differ from the defaults:
+`Txn-Token` on nested hops) needs only a mapping. Two things in this example differ from the defaults:
 the policy store knows the tool server as `acme-mcp` (the gateway target is `acme-tools`), and it prefixes Cedar
 attributes with `Acme_` (see `tests/test_example_profile.py`):
 
@@ -741,7 +754,7 @@ The Lambda's log group is `/aws/lambda/<function name>`. Useful lines have an `e
 | `rtg_unavailable` with status `401` in the log | wrong token or auth mode (with `REVA_FAIL_OPEN=true` these calls would pass instead) | the value of the secret (it may take 5 minutes to be picked up), `REVA_AUTH_MODE` |
 | `rtg_rejected` (the RTG answers `400`) | the request is invalid for the store: the prompt key, or a context attribute the schema does not declare | `REVA_PROMPT_KEY`; check what is sent as context (`REVA_DEBUG` shows the body and names what was left out). A `400` caused by context alone is retried without it |
 | everything is allowed although a policy should block it | the resource id matches no entity in the store, the policy reads an attribute nobody sends, or `REVA_MONITOR_MODE` is on | `REVA_TARGETS`; `REVA_CONTEXT_MAP` and the agents' arguments/`metadata`; turn monitor mode off |
-| nested hop still sends User in the body (`subjectSource: user`) | prior hop's transaction token was not forwarded | forward `X-Transaction-Token` from the previous allow |
+| nested hop still sends User (`subjectSource: user` / `subjectType: User`) | no `Txn-Token` on that hop: either RTG did not mint one, the interceptor did not inject it, AgentCore stripped it (missing allowlists), or the agent did not forward it | On the **entry** allow log: `pass_request` with `hasTxn` / `txnInjected` / `headerNames`. Add `Txn-Token` and `X-REVA-TOKEN` to the target's `allowedRequestHeaders` and the Runtime's `requestHeaderAllowlist`. Agent must read inbound txn and send it on nested gateway calls (`X-Reva-Agent-Id` alone is not enough) |
 | a scope policy never fires on an agent-to-agent call | the values are not in the `metadata`, their names differ from the policy's (and are not in `REVA_CONTEXT_MAP`), or the value was left out by a [context rule](#context-variables) (a decimal, a name like `password`, more than 512 bytes) | see [what agents must send](#what-agents-must-send); `REVA_DEBUG` names what was left out |
 | the gateway reports it cannot invoke the interceptor | the gateway's role lacks `lambda:InvokeFunction` on the function | step 6 |
 

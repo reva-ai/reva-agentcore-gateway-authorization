@@ -2,7 +2,7 @@
 
 Three hops cross one gateway: BFF -> orchestrator (A2A), orchestrator -> analytics (A2A),
 analytics -> tools (MCP). Txn-token model: entry hop sends User; nested hops carry
-X-Transaction-Token and omit body subject/principal. Configuration holds only what is
+Txn-Token and omit body subject/principal. Configuration holds only what is
 specific to this setup: the tool server's entity name and the store's attribute prefix.
 """
 
@@ -47,7 +47,7 @@ class ExampleQuestion(unittest.TestCase):
             _, second_logs = h.run(http_event(
                 "/acme-analytics/invocations", a2a_payload("analyse at-risk projects for ACME"),
                 headers={"Authorization": user, "traceparent": traceparent(TRACE),
-                         "X-Reva-Thread-Id": CHAT, "X-Transaction-Token": TXN}))
+                         "X-Reva-Thread-Id": CHAT, "Txn-Token": TXN}))
             second = h.body
             # 3. analytics -> tools.
             args = {"countries": ["ES", "PT"], "clients": ["ACME"], "tax_years": [],
@@ -56,7 +56,7 @@ class ExampleQuestion(unittest.TestCase):
             _, third_logs = h.run(mcp_event(
                 "acme-tools___query_project_health", args,
                 headers={"Authorization": user, "traceparent": traceparent(TRACE),
-                         "X-Reva-Thread-Id": CHAT, "X-Transaction-Token": TXN,
+                         "X-Reva-Thread-Id": CHAT, "Txn-Token": TXN,
                          "Mcp-Session-Id": CHAT}))
             third = h.body
 
@@ -114,9 +114,9 @@ class ExampleQuestion(unittest.TestCase):
                 self.assertEqual(h.server.header("X-Reva-Token-Request", index), "transaction")
                 self.assertIsNone(h.server.header("policyStoreId", index))
                 self.assertIsNone(h.server.header("X-API-Token", index))
-            self.assertIsNone(h.server.header("X-Transaction-Token", 0))
-            self.assertEqual(h.server.header("X-Transaction-Token", 1), TXN)
-            self.assertEqual(h.server.header("X-Transaction-Token", 2), TXN)
+            self.assertIsNone(h.server.header("Txn-Token", 0))
+            self.assertEqual(h.server.header("Txn-Token", 1), TXN)
+            self.assertEqual(h.server.header("Txn-Token", 2), TXN)
 
 
 if __name__ == "__main__":

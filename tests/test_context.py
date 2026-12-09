@@ -1,4 +1,4 @@
-"""Context variables: name/value pairs from the request body, as the Kong plugin 2.1.0 sends them.
+"""Context variables: name/value pairs from the request body sent to the RTG.
 
 The cases follow the plugin's own offline tests, so a request has the same context here as it
 has there.
@@ -179,6 +179,19 @@ class Limits(unittest.TestCase):
         context, _ = build_context([{"Thread-Id": "t", "PROMPT_KEY": "p", "Resource": "r",
                                      "threadid2": "fine"}])
         self.assertEqual(context, {"threadid2": "fine"})
+
+    def test_history_owned_names_are_never_forwarded(self):
+        # RTG attaches these itself; sending them (old interceptor did) blocks that.
+        context, left_out = build_context([{
+            "hops": "should-not-send", "Conversation": "nope", "chat_history": "no",
+            "messages": ["a", "b"], "ok": "yes",
+        }])
+        self.assertEqual(context, {"ok": "yes"})
+        self.assertTrue(any(n.startswith("hops ") for n in left_out))
+        self.assertTrue(any(n.lower().startswith("conversation ") for n in left_out))
+        self.assertTrue(any("chat_history" in n or "chathistory" in n.replace(" ", "")
+                            for n in left_out))
+        self.assertTrue(any(n.startswith("messages ") for n in left_out))
 
 
 if __name__ == "__main__":

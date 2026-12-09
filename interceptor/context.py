@@ -1,8 +1,8 @@
 """Name/value pairs from a request body, sent to the RTG as `context` so a policy can match on them.
 
-The same rules as the Kong plugin (2.1.0), which learned them from the RTG: the RTG refuses
-the WHOLE evaluation with HTTP 400 when one pair falls outside what it reads, so anything
-outside the rules is left out here instead of sent.
+These rules match what the RTG accepts: the RTG refuses the WHOLE evaluation
+with HTTP 400 when one pair falls outside what it reads, so anything outside
+the rules is left out here instead of sent.
 
     * a value is a string, true/false, a whole number, or a non-empty list of one of those:
       no null, decimals, objects, mixed lists, and no text that looks like a credential
@@ -32,10 +32,15 @@ MAX_NOTES = 20
 
 # Compared with the name lower-cased and reduced to its letters and digits, so "Api-Key",
 # "api_key" and "apiKey" are the same name.
+# conversation / hops / messages / chathistory: RTG-owned history. If the caller
+# supplies them, RTG keeps them and will not attach what it recorded. The old
+# DynamoDB history path set context.hops / context.conversation explicitly;
+# reserve the names so a body or REVA_CONTEXT_MAP cannot reintroduce them.
 RESERVED = frozenset((
-    "action", "authkey", "endpointtype", "endpointurl", "history", "issuer", "onbehalfof",
-    "originurl", "origintype", "principal", "prompt", "promptintent", "promptkey", "resource",
-    "rtga2a", "subject", "threadid",
+    "action", "authkey", "chathistory", "conversation", "endpointtype", "endpointurl",
+    "history", "hops", "issuer", "messages", "onbehalfof", "originurl", "origintype",
+    "principal", "prompt", "promptintent", "promptkey", "resource", "rtga2a", "subject",
+    "threadid",
 ))
 CREDENTIAL = frozenset((
     "accesstoken", "apikey", "authorization", "auth", "bearertoken", "clientsecret", "cookie",

@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 .env
 .env.bak*
+creds
 *.log
 
 # A deployment zip is built by hand and never committed.
