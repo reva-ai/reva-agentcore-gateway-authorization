@@ -241,6 +241,45 @@ class Enforcement(unittest.TestCase):
             h.server.queue(200, body)
             self.assertTrue(passed(h.run(tool_event())[0]))
 
+    def test_wait_mode_ask_surfaces_approval_token(self):
+        ask = {
+            "decision": False,
+            "context": {
+                "obligations": [{
+                    "id": "urn:reva:obligation:approval",
+                    "approvable": True,
+                    "ask_details": "manager must approve",
+                    "hitl": {
+                        "approval_token": "compact.approval.token",
+                        "token_id": "jti-1",
+                        "expires_at": "2026-12-07T00:00:00Z",
+                    },
+                }]
+            },
+        }
+        with Harness() as h:
+            h.server.queue(200, ask)
+            out, logs = h.run(tool_event())
+            block = out["mcp"]["transformedGatewayResponse"]
+            data = block["body"]["error"]["data"]
+            self.assertEqual(data["code"], "policy_denied")
+            self.assertTrue(data["approval_required"])
+            self.assertEqual(data["approval_token"], "compact.approval.token")
+            self.assertEqual(data["token_id"], "jti-1")
+            self.assertEqual(data["ask_reason"], "manager must approve")
+            self.assertEqual(data["action"], "invokeTool")
+            self.assertEqual(block["headers"]["X-Reva-Approval-Token"], "compact.approval.token")
+            self.assertEqual(block["headers"]["X-Reva-Approval-Message"], "manager must approve")
+            self.assertTrue(h.log(logs)["approvalRequired"])
+
+    def test_inbound_approval_token_is_forwarded_to_rtg_and_cleared_upstream(self):
+        with Harness() as h:
+            out, _ = h.run(tool_event(**{"X-Reva-Approval-Token": "compact.approval.token"}))
+            self.assertTrue(passed(out))
+            self.assertEqual(h.server.header("X-Reva-Approval-Token"), "compact.approval.token")
+            upstream = out["mcp"]["transformedGatewayRequest"]["headers"]
+            self.assertEqual(upstream.get("X-Reva-Approval-Token"), "")
+
     def test_custom_deny_message_and_status(self):
         with Harness(REVA_DENY_MESSAGE="No.", REVA_DENY_STATUS="451") as h:
             h.server.queue(403, {"decision": False})
@@ -265,7 +304,7 @@ class SubjectAndTxnToken(unittest.TestCase):
 
     def test_a_nested_hop_sends_no_thread_even_if_the_call_carries_one(self):
         with Harness() as h:
-            _, logs = h.run(tool_event(**{"x-transaction-token": "prior.txn.jwt",
+            _, logs = h.run(tool_event(**{"txn-token": "prior.txn.jwt",
                                           "X-Reva-Thread-Id": "chat-7", "Mcp-Session-Id": "chat-7"}))
             self.assertNotIn("session", h.body)
             self.assertNotIn("threadId", h.body)
@@ -275,17 +314,17 @@ class SubjectAndTxnToken(unittest.TestCase):
 
     def test_a_transaction_token_sent_with_a_bearer_prefix_is_forwarded_bare(self):
         with Harness() as h:
-            h.run(tool_event(**{"x-transaction-token": "Bearer prior.txn.jwt"}))
-            self.assertEqual(h.server.header("X-Transaction-Token"), "prior.txn.jwt")
+            h.run(tool_event(**{"txn-token": "Bearer prior.txn.jwt"}))
+            self.assertEqual(h.server.header("Txn-Token"), "prior.txn.jwt")
 
     def test_nested_hop_omits_subject_when_txn_token_present(self):
         with Harness() as h:
             h.server.default = {"status": 200, "body": {"decision": True, "token": "minted.txn"}}
-            out, logs = h.run(tool_event(**{"x-transaction-token": "prior.txn.jwt"}))
+            out, logs = h.run(tool_event(**{"txn-token": "prior.txn.jwt"}))
             self.assertTrue(passed(out))
             self.assertNotIn("subject", h.body)
             self.assertNotIn("principal", h.body)
-            self.assertEqual(h.server.header("X-Transaction-Token"), "prior.txn.jwt")
+            self.assertEqual(h.server.header("Txn-Token"), "prior.txn.jwt")
             self.assertEqual(h.log(logs)["subjectSource"], "transaction_token")
 
 
@@ -363,14 +402,14 @@ class A2aAndRuntime(unittest.TestCase):
             h.run(http_event("/orchestrator/invocations", a2a_payload("question"),
                              headers=headers()))
             h.run(http_event("/analytics/invocations", a2a_payload("sub question"),
-                             headers={**headers(), "x-transaction-token": "t1"}))
+                             headers={**headers(), "txn-token": "t1"}))
             body = h.body
             self.assertNotIn("subject", body)
             self.assertNotIn("principal", body)
             # Nested hop with txn token uses role=agent (speaker is the agent).
             self.assertEqual(body["transmission"]["role"], "agent")
             self.assertNotIn("context", body)
-            self.assertEqual(h.server.header("X-Transaction-Token"), "t1")
+            self.assertEqual(h.server.header("Txn-Token"), "t1")
 
 
 class PassThroughAndLocalDenies(unittest.TestCase):

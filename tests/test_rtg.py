@@ -1,3 +1,4 @@
+import json
 import unittest
 from dataclasses import replace
 from unittest import mock
@@ -5,8 +6,8 @@ from unittest import mock
 from interceptor import rtg
 from interceptor.classify import Call
 from interceptor.rtg import (ALLOW, CONDITIONAL, OPERATIONAL, POLICY_DENY, REJECTED,
-                             build_request, evaluate, interpret, request_headers,
-                             summarize_headers)
+                             approval_from_decision, build_request, evaluate, interpret,
+                             request_headers, summarize_headers)
 
 from .support import TOKEN, TRACE, FakeRTG, settings
 
@@ -96,13 +97,13 @@ class Headers(unittest.TestCase):
             user_bearer="user.jwt.here", txn_token="txn.jwt.here"))
         self.assertEqual(headers["X-API-Token"], f"Bearer {TOKEN}")
         self.assertEqual(headers["Authorization"], "Bearer user.jwt.here")
-        self.assertEqual(headers["X-Transaction-Token"], "txn.jwt.here")
+        self.assertEqual(headers["Txn-Token"], "txn.jwt.here")
 
     def test_the_thread_header_is_sent_only_when_there_is_a_thread(self):
         # a nested hop carries the prior transaction token and no thread id
         headers = dict(request_headers(settings(), TRACE, "b" * 16, "", txn_token="txn.jwt.here"))
         self.assertNotIn("X-Reva-Thread-Id", headers)
-        self.assertEqual(headers["X-Transaction-Token"], "txn.jwt.here")
+        self.assertEqual(headers["Txn-Token"], "txn.jwt.here")
 
     def test_summarize_authenticates_with_authorization_bearer_in_both_modes(self):
         for mode in ("api-token", "bearer"):
@@ -156,6 +157,29 @@ class Interpret(unittest.TestCase):
         decision = interpret(403, '{"error_type": "POLICY_DENIED", "context": {"reason": "x" }}')
         self.assertEqual((decision.error_type, decision.reason), ("POLICY_DENIED", "x"))
         self.assertLessEqual(len(interpret(500, "e" * 5000).reason), 300)
+
+    def test_wait_mode_approval_token_is_extracted(self):
+        body = {
+            "decision": False,
+            "context": {
+                "obligations": [{
+                    "id": "urn:reva:obligation:approval",
+                    "approvable": True,
+                    "ask_details": "manager must approve",
+                    "hitl": {
+                        "approval_token": "compact.approval.token",
+                        "token_id": "jti-1",
+                        "expires_at": "2026-12-07T00:00:00Z",
+                    },
+                }]
+            },
+        }
+        decision = interpret(200, json.dumps(body))
+        self.assertEqual(decision.outcome, POLICY_DENY)
+        self.assertEqual(decision.approval["approval_token"], "compact.approval.token")
+        self.assertEqual(decision.approval["token_id"], "jti-1")
+        self.assertEqual(decision.approval["reason"], "manager must approve")
+        self.assertEqual(approval_from_decision(body)["approval_token"], "compact.approval.token")
 
 
 class Evaluate(unittest.TestCase):

@@ -2,7 +2,7 @@
 
 Token-evaluation body: business prompt at the root, Reva fields under `rtg/a2a`.
 Headers request a transaction token on allow (`X-Reva-Token-Request: transaction`).
-Prior-hop tokens go as `X-Transaction-Token`; the caller's user JWT stays on
+Prior-hop tokens go as `Txn-Token`; the caller's user JWT stays on
 `Authorization` when the gateway credential uses `X-API-Token`.
 
 The HTTP status is authoritative. 200 is an allow, 403 is a policy denial; the body
@@ -33,6 +33,7 @@ ALLOW, CONDITIONAL, POLICY_DENY, REJECTED, OPERATIONAL = (
 USER_STATES = ("USER_NOT_FOUND", "USER_DISABLED")
 USER_AGENT = "reva-agentcore-interceptor/1.0"
 MIN_ATTEMPT_SECONDS = 1.0
+APPROVAL_TOKEN_HEADER = "X-Reva-Approval-Token"
 _sleep = time.sleep      # a name of its own so tests can skip the backoff without touching time
 
 
@@ -45,6 +46,47 @@ class Decision:
     attempts: int = 0
     latency_ms: int = 0
     token: str = ""         # minted transaction token on allow, when requested
+    # Wait-mode HITL: first approvable obligation that carries hitl.approval_token.
+    approval: Optional[Dict[str, Any]] = None
+
+
+def approval_from_decision(payload: Any) -> Optional[Dict[str, Any]]:
+    """First wait-mode approval token on an obligation, if any.
+
+    One token satisfies every asking layer on that call; surface the first
+    compact token found.
+    """
+    if not isinstance(payload, dict):
+        return None
+    context = payload.get("context")
+    obligations = context.get("obligations") if isinstance(context, dict) else None
+    if not isinstance(obligations, list):
+        return None
+    for obligation in obligations:
+        if not isinstance(obligation, dict) or obligation.get("approvable") is not True:
+            continue
+        hitl = obligation.get("hitl")
+        if not isinstance(hitl, dict):
+            continue
+        token = hitl.get("approval_token")
+        if not isinstance(token, str) or not token:
+            continue
+        ask = obligation.get("ask_details")
+        if isinstance(ask, str) and ask.strip():
+            reason = ask.strip()
+        elif isinstance(ask, dict) and isinstance(ask.get("reason"), str) and ask["reason"].strip():
+            reason = ask["reason"].strip()
+        else:
+            reason = obligation.get("id") if isinstance(obligation.get("id"), str) else None
+        out: Dict[str, Any] = {
+            "approval_token": token,
+            "token_id": hitl.get("token_id"),
+            "expires_at": hitl.get("expires_at"),
+        }
+        if reason:
+            out["reason"] = reason
+        return out
+    return None
 
 
 def context_for(cfg: Settings, call: Call) -> Tuple[Dict[str, Any], List[str]]:
@@ -104,7 +146,8 @@ def build_request(cfg: Settings, call: Call, principal: str, subject: Dict[str, 
 
 
 def request_headers(cfg: Settings, trace_id: str, span: str, thread_id: str,
-                    *, user_bearer: str = "", txn_token: str = ""
+                    *, user_bearer: str = "", txn_token: str = "",
+                    approval_token: str = ""
                     ) -> List[Tuple[str, str]]:
     headers = [
         ("Content-Type", "application/json"),
@@ -121,12 +164,15 @@ def request_headers(cfg: Settings, trace_id: str, span: str, thread_id: str,
         if cfg.policy_store_id:
             headers.append(("policyStoreId", cfg.policy_store_id))
     else:
-        # The gateway credential carries the scheme, as the Kong plugin sends it.
+        # The gateway credential carries the scheme on X-API-Token.
         headers.append(("X-API-Token", f"Bearer {cfg.token}"))
         if user_bearer:
             headers.append(("Authorization", f"Bearer {user_bearer}"))
     if txn_token:
-        headers.append(("X-Transaction-Token", txn_token))
+        headers.append(("Txn-Token", txn_token))
+    # Wait-mode retry: forward the caller-held approval token to RTG only.
+    if approval_token:
+        headers.append((APPROVAL_TOKEN_HEADER, approval_token))
     if cfg.verify_user_scope:
         headers.append(("X-API-Origin-App", cfg.origin_app))
         headers.append(("X-Reva-Verification-Codes", "CODE_USER_SCOPE"))
@@ -187,9 +233,14 @@ def interpret(status: int, text: str) -> Decision:
             return Decision(OPERATIONAL, status, error_type, f"unreadable {status} response")
         decision = payload.get("decision")
         if decision is False:
-            return Decision(POLICY_DENY, status, error_type, reason)
+            return Decision(POLICY_DENY, status, error_type, reason,
+                            approval=approval_from_decision(payload))
         guardrails = payload.get("guardrails")
         if isinstance(guardrails, dict) and guardrails.get("outcome") == "conditional_allow":
+            # Legacy shape without a wait-mode token. Prefer obligations+token when present.
+            approval = approval_from_decision(payload)
+            if approval:
+                return Decision(POLICY_DENY, status, error_type, reason, approval=approval)
             return Decision(CONDITIONAL, status, error_type,
                             str(guardrails.get("reason") or "conditional allow")[:300],
                             token=minted)
@@ -197,12 +248,14 @@ def interpret(status: int, text: str) -> Decision:
             return Decision(ALLOW, status, error_type, reason, token=minted)
         # An allow says so. A 2xx that carries no `decision: true` is not one.
         return Decision(POLICY_DENY, status, error_type,
-                        reason or "no allow decision in the response")
+                        reason or "no allow decision in the response",
+                        approval=approval_from_decision(payload))
     if status == 403:
         # A 403 is a policy decision only when the RTG says so. One without a `decision`
         # or an `error_type` is an edge or proxy refusing the call, not a verdict.
         if isinstance(payload, dict) and ("decision" in payload or error_type):
-            return Decision(POLICY_DENY, status, error_type, reason)
+            return Decision(POLICY_DENY, status, error_type, reason,
+                            approval=approval_from_decision(payload))
         return Decision(OPERATIONAL, status, error_type, reason or "HTTP 403 without a decision")
     if status == 401 and error_type in USER_STATES:
         return Decision(POLICY_DENY, status, error_type, reason)
@@ -260,8 +313,8 @@ def evaluate(cfg: Settings, body: Dict[str, Any], headers: List[Tuple[str, str]]
 
 def summarize_headers(cfg: Settings, thread_id: str = "") -> List[Tuple[str, str]]:
     """Auth headers for POST …/trace/summarize."""
-    # The summarize endpoint takes the credential as `Authorization: Bearer`, whichever
-    # header the evaluation call uses (the Kong plugin does the same).
+    # The summarize endpoint takes the credential as `Authorization: Bearer`,
+    # whichever header the evaluation call uses.
     headers = [
         ("Content-Type", "application/json"),
         ("Authorization", f"Bearer {cfg.token}"),
