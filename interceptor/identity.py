@@ -6,6 +6,10 @@ without re-verifying the signature. Nothing here ever logs a token.
 principal  the human (or the client, for a machine token): one claim, default `sub`
            (``REVA_USER_CLAIM``), read from ``REVA_USER_JWT_HEADER`` (default
            ``Authorization``).
+agent      on an entry call, the agent acting for that user, when the same JWT names one:
+           the value at ``REVA_ACTOR_CLAIM`` (default `act.sub`), else the OAuth client
+           at ``REVA_ACTOR_CLIENT_CLAIM`` when that is set. Read from the token only,
+           never from the request body.
 Agent subject on nested hops is derived by the RTG from Txn-Token,
 not from a body field or X-Reva-Agent-Id header.
 """
@@ -100,3 +104,23 @@ def resolve_principal(headers: Mapping[str, str], cfg: Settings
     if not principal:
         return None, [], "principal_unresolved"
     return principal, claim_list(claims, cfg.groups_claim), ""
+
+
+def resolve_agent(headers: Mapping[str, str], cfg: Settings, user: str) -> Optional[str]:
+    """The agent acting for `user`, as the user's JWT names it, or None when it names none.
+
+    The agent is the value at ``REVA_ACTOR_CLAIM`` (default `act.sub`). RFC 8693 puts the
+    current actor outermost and prior actors nested inside it, so the dotted path reads the
+    current one; an `act` that is not an object, or has no `sub`, names no agent. With no
+    agent there, ``REVA_ACTOR_CLIENT_CLAIM`` (for example `azp`), when set, names it, unless
+    the client is the user. Only the token is read: nothing the caller writes in the request
+    can name an agent.
+    """
+    claims = jwt_claims(bearer_token(headers, cfg))
+    agent = claim_value(claims, cfg.actor_claim)
+    if agent:
+        return agent
+    client = claim_value(claims, cfg.actor_client_claim)
+    if client and client != user:
+        return client
+    return None

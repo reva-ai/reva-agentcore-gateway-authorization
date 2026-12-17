@@ -31,7 +31,7 @@ from .classify import Call, Reject, Skip, classify
 from .config import Settings
 from .event import Envelope, EventError, parse_event
 from .finalize import from_envelope as finalize_hint
-from .identity import bearer_token, resolve_principal
+from .identity import bearer_token, resolve_agent, resolve_principal
 from .rtg import (ALLOW, CONDITIONAL, POLICY_DENY, REJECTED, Decision, build_request,
                   context_for, evaluate, request_headers, summarize)
 from .secret import SecretError, with_token
@@ -121,7 +121,8 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
     span = span_id(trace_id, call.span_key)
 
     # ── who is acting (token-enrich: user JWT + txn token) ──────────────────
-    # Entry (UI chat): User from the JWT. Nested hops: carry Authorization and
+    # Entry (UI chat): User from the JWT, or the Agent that JWT names as acting for the user.
+    # Nested hops: carry Authorization and
     # Txn-Token; RTG derives Agent + principal from the txn token
     # (body omits subject/principal). AgentCore Runtime often never surfaces
     # Authorization on /invocations, so a nested hop may carry only the txn —
@@ -151,10 +152,22 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
 
     subject = {"type": "User", "id": principal} if principal else {"type": "User", "id": "derived"}
     # The speaker the RTG records. Earlier user requests are recalled from hops with
-    # role=user, so the first call of a turn (the end user's utterance) is always "user";
-    # a later hop, which carries the prior transaction token, is the agent.
+    # role=user, so the first call of a turn (the end user's utterance) is "user"; a later
+    # hop, which carries the prior transaction token, is the agent.
     role = (call.role or "agent") if txn_token else "user"
     subject_source = "transaction_token" if txn_token else "user"
+    # An entry call whose JWT also names an agent acting for the user is that agent's call:
+    # the agent is the subject, the user stays the principal, and the speaker is the agent,
+    # not the user, because the request is not the user's utterance. The agent comes from the
+    # token only. A later hop sends no subject at all: the RTG takes it from the txn token.
+    agent = None if txn_token else resolve_agent(env.headers, cfg, principal)
+    if agent:
+        subject = {"type": "Agent", "id": agent}
+        role = "agent"
+        subject_source = "jwt_actor"
+        who = sha256_hex(principal)[:12]
+        _log(event="agent_call", agent=agent, principalHash=who,
+             reason=f"first call by agent {agent} acting for user {who}")
     user_bearer = bearer_token(env.headers, cfg)
 
     # ── ask the RTG (rtg/a2a token-evaluation body) ─────────────────────────
@@ -187,7 +200,8 @@ def handle(event: Any, context: Any, cfg: Settings) -> Dict[str, Any]:
          rtgMs=decision.latency_ms, totalMs=int((time.monotonic() - started) * 1000),
          trace=trace_id, traceSource=trace_source, thread=thread_id, threadSource=thread_source,
          action=call.action, resource=call.resource["id"],
-         subjectType=("derived" if txn_token else "User"), subjectSource=subject_source,
+         subjectType=("derived" if txn_token else subject["type"]),
+         subjectSource=subject_source,
          principalHash=sha256_hex(principal)[:12],
          approvalRequired=bool(decision.approval),
          route=f"{env.transport}:{env.path}")

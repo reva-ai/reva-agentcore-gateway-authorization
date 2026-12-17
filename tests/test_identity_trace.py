@@ -1,7 +1,7 @@
 import unittest
 
 from interceptor.identity import (bearer_token, claim_list, claim_value, jwt_claims,
-                                  resolve_principal)
+                                  resolve_agent, resolve_principal)
 from interceptor.trace import (parse_traceparent, resolve_thread, resolve_trace, span_id,
                                traceparent_header)
 
@@ -50,6 +50,82 @@ class Jwt(unittest.TestCase):
         self.assertEqual(claim_list(claims, "single"), ["g"])
         self.assertEqual(claim_list(claims, "realm.roles"), ["r"])
         self.assertEqual(claim_list(claims, ""), [])
+
+
+class Agent(unittest.TestCase):
+    """The agent acting for the user, named by the user's own JWT."""
+
+    def agent(self, claims, user="cust-1001", header="authorization", **env):
+        cfg = settings(**env)
+        token = {"sub": user, **claims}
+        return resolve_agent({header: bearer(token)}, cfg, user)
+
+    def test_a_token_without_act_names_no_agent(self):
+        self.assertIsNone(self.agent({}))
+
+    def test_act_sub_names_the_agent(self):
+        self.assertEqual(self.agent({"act": {"sub": "billing-agent"}}), "billing-agent")
+
+    def test_nested_act_names_the_outermost_actor(self):
+        claims = {"act": {"sub": "agent-b", "act": {"sub": "agent-a"}}}
+        self.assertEqual(self.agent(claims), "agent-b")
+
+    def test_an_act_that_is_not_an_object_names_no_agent(self):
+        for act in ("billing-agent", ["billing-agent"], 7, True, None):
+            self.assertIsNone(self.agent({"act": act}), act)
+
+    def test_an_act_without_a_usable_sub_names_no_agent(self):
+        for act in ({}, {"iss": "x"}, {"sub": ""}, {"sub": "  "}, {"sub": None},
+                    {"sub": True}, {"sub": ["a"]}, {"sub": {"id": "a"}}):
+            self.assertIsNone(self.agent({"act": act}), act)
+
+    def test_azp_is_ignored_while_the_actor_client_claim_is_unset(self):
+        self.assertIsNone(self.agent({"azp": "billing-app", "client_id": "billing-app"}))
+
+    def test_the_actor_client_claim_names_the_agent_when_there_is_no_act(self):
+        self.assertEqual(self.agent({"azp": "billing-app"}, REVA_ACTOR_CLIENT_CLAIM="azp"),
+                         "billing-app")
+        self.assertEqual(self.agent({"client_id": "billing-app"},
+                                    REVA_ACTOR_CLIENT_CLAIM="client_id"), "billing-app")
+
+    def test_a_client_that_is_the_user_names_no_agent(self):
+        self.assertIsNone(self.agent({"azp": "cust-1001"}, REVA_ACTOR_CLIENT_CLAIM="azp"))
+
+    def test_act_wins_over_the_client(self):
+        claims = {"azp": "billing-app", "act": {"sub": "billing-agent"}}
+        self.assertEqual(self.agent(claims, REVA_ACTOR_CLIENT_CLAIM="azp"), "billing-agent")
+
+    def test_an_act_without_sub_falls_through_to_the_client(self):
+        claims = {"azp": "billing-app", "act": {"iss": "x"}}
+        self.assertEqual(self.agent(claims, REVA_ACTOR_CLIENT_CLAIM="azp"), "billing-app")
+
+    def test_neither_act_nor_the_client_names_no_agent(self):
+        self.assertIsNone(self.agent({}, REVA_ACTOR_CLIENT_CLAIM="azp"))
+        self.assertIsNone(self.agent({"azp": ""}, REVA_ACTOR_CLIENT_CLAIM="azp"))
+        self.assertIsNone(self.agent({"azp": ["a"]}, REVA_ACTOR_CLIENT_CLAIM="azp"))
+
+    def test_the_actor_claim_is_configurable_like_the_user_claim(self):
+        claims = {"agent": {"id": "custom-agent"}, "act": {"sub": "ignored"}}
+        self.assertEqual(self.agent(claims, REVA_ACTOR_CLAIM="agent.id"), "custom-agent")
+        # a literal key wins over a dotted path, as for the user claim (URL-shaped claims)
+        url = "https://example.com/agent"
+        self.assertEqual(self.agent({url: "url-agent"}, REVA_ACTOR_CLAIM=url), "url-agent")
+        self.assertEqual(self.agent({"agent:id": "colon-agent"}, REVA_ACTOR_CLAIM="agent:id"),
+                         "colon-agent")
+
+    def test_the_agent_is_read_from_the_configured_jwt_header(self):
+        claims = {"act": {"sub": "billing-agent"}}
+        self.assertEqual(self.agent(claims, header="x-user-token",
+                                    REVA_USER_JWT_HEADER="X-User-Token"), "billing-agent")
+        # the default header is not read when another one is configured
+        cfg = settings(REVA_USER_JWT_HEADER="X-User-Token")
+        self.assertIsNone(resolve_agent({"authorization": bearer({"sub": "u", **claims})},
+                                        cfg, "u"))
+
+    def test_no_usable_token_names_no_agent(self):
+        cfg = settings()
+        self.assertIsNone(resolve_agent({}, cfg, "u"))
+        self.assertIsNone(resolve_agent({"authorization": "Bearer not-a-jwt"}, cfg, "u"))
 
 
 class Principal(unittest.TestCase):

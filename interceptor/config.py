@@ -105,6 +105,8 @@ class Settings:
     user_jwt_header: str = "Authorization"
     user_claim: str = "sub"
     groups_claim: str = ""
+    actor_claim: str = "act.sub"
+    actor_client_claim: str = ""
     # classification
     targets: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     unclassified: str = "skip"
@@ -184,6 +186,8 @@ class Settings:
             or "Authorization",
             user_claim=_text(env, "REVA_USER_CLAIM", "sub") or "sub",
             groups_claim=_text(env, "REVA_GROUPS_CLAIM"),
+            actor_claim=_text(env, "REVA_ACTOR_CLAIM", "act.sub") or "act.sub",
+            actor_client_claim=_text(env, "REVA_ACTOR_CLIENT_CLAIM"),
             targets={str(k): v for k, v in targets.items() if isinstance(v, dict)},
             unclassified=unclassified,
             unknown_resource=unknown_resource,

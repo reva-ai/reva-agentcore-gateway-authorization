@@ -36,7 +36,8 @@ agent ──► AgentCore Gateway ──► [ this Lambda ] ──► target (MC
 For every request that reaches the gateway, the Lambda:
 
 1. works out **what is being called** from the shape of the payload (a tool, or an agent) and **who is calling**
-   (token enrich: user JWT on `Authorization`, and on nested hops the minted `Txn-Token`);
+   (token enrich: user JWT on `Authorization`, which also names the acting agent when the token has one, and on
+   nested hops the minted `Txn-Token`);
 2. asks the RTG, sending `traceparent` on every hop, and on the first call of a trace the thread id and `session.id`
    so the RTG can attach earlier turns (nested hops send the txn token instead; the RTG already has the thread);
 3. on an allow, lets the request through (and injects a minted txn token); on a deny, answers `403` itself.
@@ -307,7 +308,7 @@ hop, because agents send it on their nested tool calls as well.
 
 Every agent that calls through the gateway has to send a few things. See [what agents must send](#what-agents-must-send).
 The ones that matter most are the same `traceparent` on every call of a prompt, the user's JWT, and
-on nested hops the minted `Txn-Token` (token enrich).
+on every nested call the `Txn-Token` the agent received (token enrich). See [which token to send](#which-token-to-send).
 
 ### 9. Check that it works
 
@@ -413,6 +414,7 @@ Other parameters (all have defaults; most map to the `REVA_*` settings in the [c
 | `ExistingTokenSecretName` or `ExistingTokenSecretArn` | empty | use a secret that already exists instead of creating one (give one, not both; no secret is created) |
 | `RtgBaseUrl`, `RtgAuthMode` | `https://api.reva.ai`, `api-token` | the RTG and how the token is sent |
 | `UserClaim`, `PromptKey` | `sub`, `content` | the JWT claim that identifies the user, and the RTG prompt field |
+| `ActorClaim`, `ActorClientClaim` | `act.sub`, empty | `REVA_ACTOR_CLAIM` and `REVA_ACTOR_CLIENT_CLAIM`: the JWT claims that name the agent acting for the user (see [who is calling](#who-is-calling-token-enrich)) |
 | `TargetsJson` | `{}` | `REVA_TARGETS` |
 | `MonitorMode`, `FailOpen`, `DebugLogging` | `false` | the first run's `MonitorMode=true` logs denials without blocking |
 
@@ -430,10 +432,10 @@ Good to know:
 
 | | Required | Why |
 |---|---|---|
-| the user's JWT in `REVA_USER_JWT_HEADER` (default `Authorization: Bearer <user JWT>`), and `passRequestHeaders: true` on the gateway | yes on the UI entry hop; send on nested hops when the runtime forwards it | token enrich: RTG reads the user from the JWT (`REVA_USER_CLAIM`) |
+| the user's JWT in `REVA_USER_JWT_HEADER` (default `Authorization: Bearer <user JWT>`), and `passRequestHeaders: true` on the gateway | yes on the UI entry hop; send on nested hops when the runtime forwards it | token enrich: RTG reads the user from the JWT (`REVA_USER_CLAIM`). Send the end user's token unchanged. If the same token also names an agent acting for the user, at `act.sub` (`REVA_ACTOR_CLAIM`), the entry call is evaluated as that agent's, with the user as principal (see [who is calling](#who-is-calling-token-enrich)). A nested hop does not read it |
 | the same W3C **`traceparent`** on every call of one prompt | yes | correlates hops so the RTG can attach earlier history. An OpenTelemetry-instrumented HTTP client normally propagates it; check yours |
 | a **session/thread id** on the UI chat turn: `X-Reva-Session-Id` (preferred), or `X-Reva-Thread-Id`, or A2A `contextId`, or `Mcp-Session-Id` | yes for multi-turn chat + summarize | links prompts of one chat. Only `X-Reva-Session-Id` / `X-Reva-Thread-Id` mark the entry RESPONSE for `/trace/summarize`. It is sent to the RTG on the first call only; nested hops (a txn token is present) send none. Without one, each prompt is its own chat |
-| `Txn-Token` from the prior allow on nested hops | yes for nested hops | token enrich: RTG derives Agent subject from the token. Inbound fallback order is `Txn-Token`, then `X-Transaction-Token`, then `X-Reva-Token` / `X-REVA-TOKEN`. Entry allow mints it via `X-Reva-Token-Request: transaction`; the interceptor injects `Txn-Token` + `X-REVA-TOKEN` on the request to the target. **Gateway target** `allowedRequestHeaders` and **Runtime** `requestHeaderAllowlist` must include those names or AgentCore drops them before the agent sees them |
+| `Txn-Token` from the request the agent is handling, on every nested call | yes for nested hops | token enrich: RTG derives Agent subject from the token. Send the token that arrived on the request the agent is handling, exactly as received, on every call it makes while handling it, however many calls that is (see [which token to send](#which-token-to-send)). Inbound fallback order is `Txn-Token`, then `X-Transaction-Token`, then `X-Reva-Token` / `X-REVA-TOKEN`. Entry allow mints it via `X-Reva-Token-Request: transaction`; the interceptor injects `Txn-Token` + `X-REVA-TOKEN` on the request to the target. **Gateway target** `allowedRequestHeaders` and **Runtime** `requestHeaderAllowlist` must include those names or AgentCore drops them before the agent sees them |
 | `X-Reva-Approval-Token` when retrying a wait-mode ask | when retrying after an approval-required deny | Compact approval token from a prior ask refusal (also returned as this response header, and as `approval_token` / JSON-RPC `error.data.approval_token`). The interceptor forwards it to RTG and clears it before the upstream hop so the token is not passed on. A token is reusable until it expires. Gateway / Runtime allowlists must include `X-Reva-Approval-Token` for the retry to reach the interceptor. |
 | `X-Reva-Approval-Message` | (response only) | Obligation ask reason (`ask_details`) on a wait-mode deny, alongside `ask_reason` in the body / JSON-RPC `error.data`. Not sent on the retry. |
 | values a policy needs to see (countries, clients, ...) in the call: **tool arguments** for a tool call, the **`metadata`** of the request, message or parts for an agent call | only where a policy reads them | sent under their own names ([context variables](#context-variables)), which is what a policy reads |
@@ -458,6 +460,26 @@ An A2A call carries its extra values like this:
 `metadata` is a standard, free-form A2A field. Every key in the request's, the message's and each part's `metadata`
 is sent on to the RTG under its own name, within the [rules for context variables](#context-variables); an empty
 value is left out. The A2A HTTP+JSON binding carries the same fields in `POST /<agent>/message:send`'s body.
+
+### Which token to send
+
+An agent sends the `Txn-Token` that arrived on the request it is handling, and it sends that same token on every
+call it makes while handling that request: a tool call, then a call to another agent, in any order and in any
+number. For example, agent A receives token A, calls a tool, then calls agent B:
+
+```
+agent A  ->  tool      Txn-Token: <token A>    (from the request A received)
+agent A  ->  agent B   Txn-Token: <token A>    (the same token again)
+agent B  ->  tool      Txn-Token: <token B>    (from the request B received)
+```
+
+On each allow the interceptor injects a token issued for the target on the request it sends there, so agent B
+receives token B. Agent A never sends token B. The interceptor adds no token to a response, so an agent has only the
+one it received: don't look for a new one to send on the next call. Reva takes the calling agent from the token, so
+a token issued for another service makes the next call look as if that service made it.
+
+The token is short-lived, and Reva sets the lifetime for your deployment. One token serves all of an agent's calls
+for a request, so the lifetime has to cover the whole time the agent spends on it.
 
 ## Verify it
 
@@ -515,8 +537,9 @@ hop in its own store.
    "action":"invokeTool","resource":"my-target/my_tool","subjectType":"derived","subjectSource":"transaction_token",
    ...}`. `decision` is `permit`, `deny`, or one of `permit_conditional`, `monitor_would_deny` (monitor mode: the RTG
    said no, the call went through) and `permit_fail_open` (the RTG could not be asked and `REVA_FAIL_OPEN=true`).
-   Check that `trace` is the same for every hop of the prompt, `subjectType` is what you expect, and `traceSource`
-   says `traceparent`.
+   Check that `trace` is the same for every hop of the prompt, `subjectType` is what you expect (`Agent` and
+   `subjectSource` `jwt_actor` when the user's JWT names the agent acting for them), and `traceSource` says
+   `traceparent`.
 4. In the **RTG's decision log**, hops of one prompt share a `traceparent` / thread id; the RTG attaches earlier
    hops from its store for that trace.
 
@@ -605,13 +628,34 @@ them anything you do not want evaluated.
 | | Where it comes from |
 |---|---|
 | **principal** (`User`) | the bearer JWT's `REVA_USER_CLAIM` (default `sub`), when `REVA_USER_JWT_HEADER` (default `Authorization`) is present. |
-| **subject (UI entry hop)** | `User` from the JWT (body includes `subject` / `principal`), `transmission.role` is `user`. |
-| **subject (nested hop)** | derived by the RTG from `Txn-Token` (body omits subject/principal and the thread id; `transmission.role` is the call's own, `agent` by default). Send the user JWT as well when the runtime forwards it (`Authorization` + txn). |
+| **agent (entry hop)** | optional: the agent acting for the user, read from the same JWT. It is the value at `REVA_ACTOR_CLAIM` (default `act.sub`, the current actor of an OAuth token exchange token, RFC 8693; with a nested `act` it is the outermost). With none there, and `REVA_ACTOR_CLIENT_CLAIM` set (for example `azp` or `client_id`), that claim's value, unless it equals the user. An `act` that is not an object, or has no `sub`, names no agent. |
+| **subject (UI entry hop)** | the agent, when the JWT names one: `Agent` (body includes `subject` / `principal`, the principal being the user), `transmission.role` is `agent`. Otherwise `User` from the JWT (same body fields), `transmission.role` is `user`. |
+| **subject (nested hop)** | derived by the RTG from `Txn-Token` (body omits subject/principal and the thread id; `transmission.role` is the call's own, `agent` by default). The JWT's `act` is not read. Send the user JWT as well when the runtime forwards it (`Authorization` + txn). |
 | **groups** | optional: the claim in `REVA_GROUPS_CLAIM` becomes `UserGroup` parents of the user (entry hop only). |
 
 The gateway has already validated the JWT, so it is decoded without re-verifying. Nested Agent identity
-comes from the minted transaction token, not from `X-Reva-Agent-Id`. Absence of a txn token is **not**
+comes from the minted transaction token, not from `X-Reva-Agent-Id`. The agent is the one the token was issued for, so an
+agent sends the token it received, not one issued for another service. Absence of a txn token is **not**
 how entry vs nested is decided for summarize — that uses the explicit `X-Reva-Session-Id` / `X-Reva-Thread-Id` on the call.
+
+When an agent calls for the user, the same token names both: the user in `sub` and the agent in `act` (OAuth token
+exchange, RFC 8693). A token with `"sub": "cust-1001"` and `"act": {"sub": "billing-agent"}` is evaluated as the agent
+`billing-agent` acting for the user `cust-1001`, so a policy can treat a customer and that customer's agent
+differently. The call is recorded as the agent's (`transmission.role` `agent`), not as the user's utterance, and the
+user's groups stay the user's. A token that names no agent is evaluated as the user's own call. Only an entry call is
+read this way: a nested hop sends no subject or principal, even when its JWT carries `act`.
+
+If your sign-in names the agent only by its OAuth client, set `REVA_ACTOR_CLIENT_CLAIM` to `azp` or `client_id`. Its
+value then names the agent when the token has no `act`, unless it equals the user. Set it only on a gateway whose
+callers are all agents: a person's own app has an OAuth client too, and every call from it would be taken for an
+agent's.
+
+The interceptor reads the agent from the token and nowhere else, so nothing in a request body (tool arguments,
+`_meta`, A2A `metadata` or message parts) can name one. It does not verify who the agent is: the sign-in that issues
+the token does, and the gateway has validated the token before the interceptor reads it. Register the agent in
+Reva under the id the token carries, so a policy can match it. The log line `agent_call` records the first call by
+an agent (the agent's id, and the user hashed), and the `decision` line shows `subjectType` `Agent` and
+`subjectSource` `jwt_actor`.
 
 ### History
 
@@ -723,6 +767,8 @@ Everything is an environment variable.
 | `REVA_TIMEOUT_SECONDS`, `REVA_RETRIES`, `REVA_SAFETY_MARGIN_MS` | `15`, `1`, `2000` | per-attempt timeout, retries, time kept back from the Lambda's own deadline |
 | `REVA_USER_JWT_HEADER` | `Authorization` | request header that carries the user's JWT as `Bearer <token>` (the name and the scheme are matched without regard to case). Change it when `Authorization` holds a gateway key rather than the end-user JWT |
 | `REVA_USER_CLAIM` | `sub` | principal claim |
+| `REVA_ACTOR_CLAIM` | `act.sub` | JWT claim, as a dotted path, that names the agent acting for the user. `act.sub` is the current actor of an OAuth token exchange token (RFC 8693). When the user's token names an agent, the entry call is evaluated as that agent acting for the user |
+| `REVA_ACTOR_CLIENT_CLAIM` | off | JWT claim holding the OAuth client, such as `azp` or `client_id`, used to name the agent when the token has no `act`, unless it equals the user. Set it only on a gateway whose callers are all agents: a person's own app has a client too |
 | `REVA_GROUPS_CLAIM` | off | list claim → `UserGroup` parents |
 | `REVA_TARGETS` | `{}` | per-target `id` alias, `endpoint`, `kind: skip` |
 | `REVA_UNCLASSIFIED` | `skip` | `deny` refuses HTTP traffic that is neither A2A nor `/<target>/invocations` |
@@ -771,7 +817,8 @@ conversation blocks, or scope blocks.
 ## Troubleshooting
 
 The Lambda's log group is `/aws/lambda/<function name>`. Useful lines have an `event` field: `decision`,
-`local_deny` (denied before asking the RTG; `code` says why), `warn`, `error`, `skip`.
+`local_deny` (denied before asking the RTG; `code` says why), `agent_call` (the first call by an agent acting for
+the user), `warn`, `error`, `skip`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
@@ -783,7 +830,9 @@ The Lambda's log group is `/aws/lambda/<function name>`. Useful lines have an `e
 | `rtg_unavailable` with status `401` in the log | wrong token or auth mode (with `REVA_FAIL_OPEN=true` these calls would pass instead) | the value of the secret (it may take 5 minutes to be picked up), `REVA_AUTH_MODE` |
 | `rtg_rejected` (the RTG answers `400`) | the request is invalid for the store: the prompt key, or a context attribute the schema does not declare | `REVA_PROMPT_KEY`; check what is sent as context (`REVA_DEBUG` shows the body and names what was left out). A `400` caused by context alone is retried without it |
 | everything is allowed although a policy should block it | the resource id matches no entity in the store, the policy reads an attribute nobody sends, or `REVA_MONITOR_MODE` is on | `REVA_TARGETS`; the agents' arguments/`metadata`; turn monitor mode off |
-| nested hop still sends User (`subjectSource: user` / `subjectType: User`) | no `Txn-Token` on that hop: either RTG did not mint one, the interceptor did not inject it, AgentCore stripped it (missing allowlists), or the agent did not forward it | On the **entry** allow log: `pass_request` with `hasTxn` / `txnInjected` / `headerNames`. Add `Txn-Token` and `X-REVA-TOKEN` to the target's `allowedRequestHeaders` and the Runtime's `requestHeaderAllowlist`. Agent must read inbound txn and send it on nested gateway calls (`X-Reva-Agent-Id` alone is not enough) |
+| nested hop still sends User, or the agent its JWT names (`subjectSource: user` / `jwt_actor`) | no `Txn-Token` on that hop: either RTG did not mint one, the interceptor did not inject it, AgentCore stripped it (missing allowlists), or the agent did not forward it | On the **entry** allow log: `pass_request` with `hasTxn` / `txnInjected` / `headerNames`. Add `Txn-Token` and `X-REVA-TOKEN` to the target's `allowedRequestHeaders` and the Runtime's `requestHeaderAllowlist`. Agent must read the txn token on its inbound request and send that same token on every nested gateway call (`X-Reva-Agent-Id` alone is not enough) |
+| the entry call is the user's (`subjectType: User`) although an agent made it | the user's JWT has no agent at `REVA_ACTOR_CLAIM` (the sign-in did not do a token exchange, or puts the agent elsewhere), or the agent is named only by its OAuth client and `REVA_ACTOR_CLIENT_CLAIM` is not set | decode the JWT and check for `act.sub`; set `REVA_ACTOR_CLAIM`, or `REVA_ACTOR_CLIENT_CLAIM` on a gateway whose callers are all agents |
+| a call is recorded under the wrong agent, for example under the target of an earlier call | the agent sent a token other than the one on its own inbound request, for example one issued for an earlier hop | send the token from the inbound request on every call the agent makes; see [which token to send](#which-token-to-send) |
 | a scope policy never fires on an agent-to-agent call | the values are not in the `metadata`, their names differ from the policy's, or the value was left out by a [context rule](#context-variables) (a decimal, a name like `password`, more than 512 bytes) | see [what agents must send](#what-agents-must-send); `REVA_DEBUG` names what was left out |
 | the gateway reports it cannot invoke the interceptor | the gateway's role lacks `lambda:InvokeFunction` on the function | step 6 |
 

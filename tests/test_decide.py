@@ -341,6 +341,244 @@ class SubjectAndTxnToken(unittest.TestCase):
             self.assertEqual(h.log(logs)["subjectSource"], "transaction_token")
 
 
+def agent_headers(claims=None, **extra):
+    """Headers whose user JWT is the example token: customer cust-1001, plus `claims`."""
+    token = {"iss": "https://login.example.com", "sub": "cust-1001",
+             "aud": "https://agent-api.example.com", "scope": "billing.read", **(claims or {})}
+    return headers(authorization=False, Authorization=bearer(token), **extra)
+
+
+FORGED = {"act": {"sub": "forged"}, "act.sub": "forged", "azp": "forged",
+          "agent": "forged", "subject": "forged"}
+
+
+class ActingAgent(unittest.TestCase):
+    """The entry call names the agent acting for the user when the user's own JWT does."""
+
+    def assert_agent_for_user(self, h, agent, user="cust-1001"):
+        self.assertEqual(h.body["subject"], {"type": "Agent", "id": agent})
+        self.assertEqual(h.body["principal"], {"type": "User", "id": user})
+        self.assertEqual(h.body["transmission"]["role"], "agent")
+
+    def assert_users_own(self, h, user="cust-1001"):
+        self.assertEqual(h.body["subject"], {"type": "User", "id": user})
+        self.assertEqual(h.body["principal"], {"type": "User", "id": user})
+        self.assertEqual(h.body["transmission"]["role"], "user")
+
+    def tool(self, claims=None, **header_kwargs):
+        return mcp_event("srv___get_bill", {"month": "dec"},
+                         headers=agent_headers(claims, **header_kwargs))
+
+    def test_a_token_without_act_is_the_users_own_call(self):
+        with Harness() as h:
+            _, logs = h.run(self.tool())
+            self.assert_users_own(h)
+            self.assertEqual(h.log(logs)["subjectType"], "User")
+            self.assertEqual(h.log(logs)["subjectSource"], "user")
+
+    def test_act_sub_names_the_agent_and_the_user_stays_the_principal(self):
+        with Harness() as h:
+            out, logs = h.run(self.tool({"act": {"sub": "billing-agent"}}))
+            self.assertTrue(passed(out))
+            self.assert_agent_for_user(h, "billing-agent")
+            entry = h.log(logs)
+            self.assertEqual((entry["subjectType"], entry["subjectSource"]),
+                             ("Agent", "jwt_actor"))
+            note = h.log(logs, "agent_call")
+            self.assertEqual(note["agent"], "billing-agent")
+            self.assertEqual(note["principalHash"], entry["principalHash"])
+            self.assertIn("first call by agent billing-agent acting for", note["reason"])
+            self.assertNotIn("cust-1001", logs)           # the user is logged hashed, as ever
+            # still the entry call: the user's JWT goes to the RTG, the thread is recorded
+            self.assertEqual(h.server.header("Authorization")[:7], "Bearer ")
+            self.assertEqual(h.body["session"], {"id": "chat-1"})
+            self.assertEqual(h.server.header("X-Reva-Thread-Id"), "chat-1")
+
+    def test_nested_act_names_the_outermost_actor(self):
+        with Harness() as h:
+            h.run(self.tool({"act": {"sub": "agent-b", "act": {"sub": "agent-a"}}}))
+            self.assert_agent_for_user(h, "agent-b")
+
+    def test_an_act_that_names_no_agent_is_the_users_own_call_and_is_still_evaluated(self):
+        for act in ("billing-agent", {"iss": "x"}, {"sub": ""}, ["billing-agent"]):
+            with self.subTest(act=act), Harness() as h:
+                out, _ = h.run(self.tool({"act": act}))
+                self.assertTrue(passed(out))
+                self.assertEqual(len(h.server.requests), 1)
+                self.assert_users_own(h)
+
+    def test_the_client_claim_is_ignored_unless_configured(self):
+        with Harness() as h:
+            h.run(self.tool({"azp": "billing-app"}))
+            self.assert_users_own(h)
+
+    def test_the_actor_client_claim_names_the_agent_when_there_is_no_act(self):
+        with Harness(REVA_ACTOR_CLIENT_CLAIM="azp") as h:
+            h.run(self.tool({"azp": "billing-app"}))
+            self.assert_agent_for_user(h, "billing-app")
+
+    def test_a_client_that_is_the_user_changes_nothing(self):
+        with Harness(REVA_ACTOR_CLIENT_CLAIM="azp") as h:
+            h.run(self.tool({"azp": "cust-1001"}))
+            self.assert_users_own(h)
+
+    def test_act_wins_over_the_client(self):
+        with Harness(REVA_ACTOR_CLIENT_CLAIM="azp") as h:
+            h.run(self.tool({"azp": "billing-app", "act": {"sub": "billing-agent"}}))
+            self.assert_agent_for_user(h, "billing-agent")
+
+    def test_a_token_with_neither_act_nor_a_client_is_the_users_own_call(self):
+        with Harness(REVA_ACTOR_CLIENT_CLAIM="azp") as h:
+            h.run(self.tool())
+            self.assert_users_own(h)
+
+    def test_the_actor_claim_is_configurable(self):
+        with Harness(REVA_ACTOR_CLAIM="agent.id") as h:
+            h.run(self.tool({"agent": {"id": "custom-agent"}, "act": {"sub": "ignored"}}))
+            self.assert_agent_for_user(h, "custom-agent")
+
+    def test_the_agent_is_read_from_the_configured_jwt_header(self):
+        with Harness(REVA_USER_JWT_HEADER="X-User-Token") as h:
+            token = {"sub": "cust-1001", "act": {"sub": "billing-agent"}}
+            h.run(mcp_event("srv___t", {}, headers=headers(
+                authorization=False, **{"X-User-Token": bearer(token)})))
+            self.assert_agent_for_user(h, "billing-agent")
+
+    def test_groups_stay_the_users_when_an_agent_acts(self):
+        with Harness(REVA_GROUPS_CLAIM="groups") as h:
+            h.run(self.tool({"groups": ["Finance"], "act": {"sub": "billing-agent"}}))
+            self.assert_agent_for_user(h, "billing-agent")
+            self.assertEqual(h.body["entities"], [{
+                "uid": {"type": "User", "id": "cust-1001"},
+                "parents": [{"type": "UserGroup", "id": "Finance"}]}])
+
+    def test_every_kind_of_call_is_the_agents_when_the_token_names_one(self):
+        token = {"act": {"sub": "billing-agent"}}
+        a2a = a2a_payload("Which projects are at risk?", context_id="ctx-7")
+        calls = {
+            "an MCP tool call": self.tool(token),
+            "an A2A JSON-RPC call": http_event(
+                "/agent-a/invocations", a2a, headers=agent_headers(token)),
+            "an A2A REST call": http_event(
+                "/agent-a/message:send", a2a["params"], headers=agent_headers(token)),
+            "a plain runtime call": http_event(
+                "/my-agent/invocations", {"prompt": "hi"}, headers=agent_headers(token)),
+            "a model call": http_event(
+                "/inference/v1/chat/completions",
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                headers=agent_headers(token)),
+        }
+        for name, event in calls.items():
+            with self.subTest(name), Harness() as h:
+                out, _ = h.run(event)
+                self.assertTrue(passed(out))
+                self.assertEqual(len(h.server.requests), 1)
+                self.assert_agent_for_user(h, "billing-agent")
+
+    def test_the_agent_is_never_read_from_what_the_caller_writes_in_the_request(self):
+        # The token names no agent; the request body names one in every place it can.
+        a2a = a2a_payload("hello", context_id="ctx-1")
+        a2a["params"]["metadata"] = dict(FORGED)
+        a2a["params"]["message"]["metadata"] = dict(FORGED)
+        a2a["params"]["message"]["parts"][0]["metadata"] = dict(FORGED)
+        a2a["params"]["message"]["parts"].append({"kind": "data", "data": dict(FORGED)})
+        mcp = mcp_event("srv___t", {**FORGED, "customer": {**FORGED}},
+                        headers=agent_headers())
+        mcp["mcp"]["gatewayRequest"]["body"]["params"]["_meta"] = dict(FORGED)
+        mcp["mcp"]["gatewayRequest"]["body"]["params"]["metadata"] = dict(FORGED)
+        runtime = {"prompt": "hi", "metadata": dict(FORGED), **FORGED}
+        calls = {
+            "MCP arguments and _meta": mcp,
+            "A2A request, message and part metadata, and a data part": http_event(
+                "/agent-a/invocations", a2a, headers=agent_headers()),
+            "an A2A REST body": http_event(
+                "/agent-a/message:send", a2a["params"], headers=agent_headers()),
+            "a runtime body": http_event("/my-agent/invocations", runtime,
+                                         headers=agent_headers()),
+            "a model call's metadata": http_event(
+                "/inference/v1/chat/completions",
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}],
+                 "metadata": dict(FORGED), **FORGED},
+                headers=agent_headers()),
+        }
+        for name, event in calls.items():
+            for env in ({}, {"REVA_ACTOR_CLIENT_CLAIM": "azp"}):
+                with self.subTest(name, settings=env), Harness(**env) as h:
+                    h.run(event)
+                    self.assertEqual(len(h.server.requests), 1)
+                    self.assert_users_own(h)
+                    self.assertNotIn("forged", json.dumps(h.body["subject"]))
+                    self.assertNotIn("forged", json.dumps(h.body["principal"]))
+
+    def test_a_forged_header_does_not_name_an_agent_either(self):
+        with Harness() as h:
+            h.run(self.tool(**{"x-reva-agent-id": "forged", "X-Reva-Actor": "forged",
+                               "Act": "forged"}))
+            self.assert_users_own(h)
+
+    def test_a_token_naming_an_agent_does_not_let_a_forged_body_change_who_it_is(self):
+        with Harness() as h:
+            event = mcp_event("srv___t", dict(FORGED),
+                              headers=agent_headers({"act": {"sub": "billing-agent"}}))
+            h.run(event)
+            self.assert_agent_for_user(h, "billing-agent")
+
+    def test_a_nested_hop_is_unchanged_even_when_its_jwt_has_act(self):
+        with Harness() as h:
+            h.server.default = {"status": 200, "body": {"decision": True, "token": "minted.txn"}}
+            _, logs = h.run(self.tool({"act": {"sub": "billing-agent"}},
+                                      **{"txn-token": "prior.txn.jwt"}))
+            self.assertNotIn("subject", h.body)
+            self.assertNotIn("principal", h.body)
+            self.assertNotIn("entities", h.body)
+            self.assertEqual(h.body["transmission"]["role"], "agent")
+            self.assertEqual(h.server.header("Txn-Token"), "prior.txn.jwt")
+            entry = h.log(logs)
+            self.assertEqual((entry["subjectType"], entry["subjectSource"]),
+                             ("derived", "transaction_token"))
+            self.assertEqual([l for l in logs.splitlines() if '"agent_call"' in l], [])
+
+    def test_a_nested_hop_with_no_jwt_is_unchanged(self):
+        with Harness() as h:
+            h.run(mcp_event("srv___t", {}, headers={
+                "traceparent": traceparent(), "txn-token": "prior.txn.jwt"}))
+            self.assertNotIn("subject", h.body)
+            self.assertEqual(h.body["transmission"]["role"], "agent")
+
+    def test_an_agent_that_drops_its_token_and_resends_the_jwt_starts_a_new_turn(self):
+        # A call that carries no transaction token is an entry call, whoever makes it.
+        with Harness() as h:
+            h.run(self.tool({"act": {"sub": "billing-agent"}}))
+            self.assert_agent_for_user(h, "billing-agent")
+            h.run(self.tool({"act": {"sub": "billing-agent"}}, **{"txn-token": "t1"}))
+            self.assertNotIn("subject", h.body)
+
+    def test_the_response_report_is_still_decided_by_the_explicit_session_header(self):
+        from interceptor.event import parse_event
+        from interceptor.finalize import from_envelope
+
+        def response(request_headers):
+            return parse_event({"interceptorInputVersion": "1.0", "mcp": {
+                "gatewayRequest": {"path": "/mcp", "httpMethod": "POST",
+                                   "headers": request_headers,
+                                   "body": {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}},
+                "gatewayResponse": {"statusCode": 200, "body": {
+                    "result": {"content": [{"type": "text", "text": "done"}]}}}}})
+
+        agent_jwt = agent_headers({"act": {"sub": "billing-agent"}})
+        # An agent-named JWT and no txn token does not by itself make this the turn's entry.
+        self.assertFalse(from_envelope(response(agent_jwt)).should_summarize)
+        # The explicit session header does, with or without a txn token.
+        self.assertTrue(from_envelope(
+            response({**agent_jwt, "X-Reva-Session-Id": "ui-chat"})).should_summarize)
+        self.assertTrue(from_envelope(
+            response({**agent_jwt, "X-Reva-Session-Id": "ui-chat",
+                      "Txn-Token": "minted.txn"})).should_summarize)
+        # A txn token without the header does not.
+        self.assertFalse(from_envelope(
+            response({**agent_jwt, "Txn-Token": "minted.txn"})).should_summarize)
+
+
 class A2aAndRuntime(unittest.TestCase):
     def a2a(self, **kwargs):
         return http_event("/agent-a/invocations",

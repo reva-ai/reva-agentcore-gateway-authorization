@@ -53,6 +53,8 @@
           },
           "Parameters": [
             "UserClaim",
+            "ActorClaim",
+            "ActorClientClaim",
             "TargetsJson"
           ]
         },
@@ -196,6 +198,17 @@
       "Default": "sub",
       "MinLength": 1,
       "Description": "JWT claim that identifies the user (the principal)."
+    },
+    "ActorClaim": {
+      "Type": "String",
+      "Default": "act.sub",
+      "MinLength": 1,
+      "Description": "JWT claim, as a dotted path, that names the agent acting for the user: act.sub is the current actor of an OAuth token exchange token (RFC 8693). When the user's token names an agent, the first call is evaluated as that agent acting for the user."
+    },
+    "ActorClientClaim": {
+      "Type": "String",
+      "Default": "",
+      "Description": "JWT claim holding the OAuth client, such as azp or client_id, used to name the agent when the token has no act. Leave it empty unless every caller of the gateway is an agent: a person's own app has an OAuth client too."
     },
     "TargetsJson": {
       "Type": "String",
@@ -919,6 +932,12 @@
             },
             "REVA_USER_CLAIM": {
               "Ref": "UserClaim"
+            },
+            "REVA_ACTOR_CLAIM": {
+              "Ref": "ActorClaim"
+            },
+            "REVA_ACTOR_CLIENT_CLAIM": {
+              "Ref": "ActorClientClaim"
             },
             "REVA_TARGETS": {
               "Ref": "TargetsJson"

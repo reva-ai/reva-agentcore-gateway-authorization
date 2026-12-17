@@ -60,6 +60,15 @@ class IdentitySettings(unittest.TestCase):
         self.assertEqual((cfg.user_jwt_header, cfg.user_claim), ("X-User-Token", "email"))
         self.assertEqual(build(REVA_USER_JWT_HEADER="  ").user_jwt_header, "Authorization")
 
+    def test_actor_claim_defaults_to_act_sub_and_the_client_claim_is_off(self):
+        bare = Settings.from_env({})
+        self.assertEqual((bare.actor_claim, bare.actor_client_claim), ("act.sub", ""))
+        cfg = build(REVA_ACTOR_CLAIM="agent.id", REVA_ACTOR_CLIENT_CLAIM="azp")
+        self.assertEqual((cfg.actor_claim, cfg.actor_client_claim), ("agent.id", "azp"))
+        self.assertEqual(build(REVA_ACTOR_CLAIM="  ").actor_claim, "act.sub")
+        self.assertEqual(build(REVA_ACTOR_CLIENT_CLAIM="  ").actor_client_claim, "")
+        self.assertEqual(cfg.errors, ())
+
 
 if __name__ == "__main__":
     unittest.main()
