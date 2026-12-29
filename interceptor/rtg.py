@@ -23,6 +23,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import __version__
 from .classify import Call
 from .config import SUMMARIZE_OUTPUT_MAX, Settings
 from .context import build_context
@@ -31,7 +32,7 @@ from .trace import traceparent_header
 ALLOW, CONDITIONAL, POLICY_DENY, REJECTED, OPERATIONAL = (
     "allow", "conditional", "policy_deny", "rejected", "operational")
 USER_STATES = ("USER_NOT_FOUND", "USER_DISABLED")
-USER_AGENT = "reva-agentcore-interceptor/1.0"
+USER_AGENT = f"reva-agentcore-interceptor/{__version__}"
 MIN_ATTEMPT_SECONDS = 1.0
 APPROVAL_TOKEN_HEADER = "X-Reva-Approval-Token"
 _sleep = time.sleep      # a name of its own so tests can skip the backoff without touching time
@@ -162,6 +163,11 @@ def request_headers(cfg: Settings, trace_id: str, span: str, thread_id: str,
         headers.append(("X-API-Token", f"Bearer {cfg.token}"))
         if user_bearer:
             headers.append(("Authorization", f"Bearer {user_bearer}"))
+            # The RTG reads the user from this JWT itself, by the claim named here, and the
+            # body's principal is not used. It is sent whatever the claim is, `sub` included,
+            # so there is one behavior. A transaction token already holds the user, so the
+            # RTG ignores the header on a hop that carries one.
+            headers.append(("X-Principal-Claim", cfg.user_claim))
     if txn_token:
         headers.append(("Txn-Token", txn_token))
     # Wait-mode retry: forward the caller-held approval token to RTG only.

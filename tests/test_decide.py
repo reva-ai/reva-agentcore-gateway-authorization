@@ -153,6 +153,35 @@ class Evaluation(unittest.TestCase):
             self.assertEqual(h.body["principal"]["id"], "bob")
             self.assertEqual(h.server.header("Authorization")[:7], "Bearer ")
 
+    def test_the_rtg_is_told_which_claim_names_the_user_on_every_hop(self):
+        jwt = bearer({"oid": "object-id", "sub": "pairwise"})
+        for extra in ({}, {"Txn-Token": "prior"}):
+            with Harness(REVA_USER_CLAIM="oid") as h:
+                h.server.queue(200, {"decision": True, "token": "minted"})
+                out, _ = h.run(mcp_event("srv___t", {}, headers=headers(Authorization=jwt, **extra)))
+                self.assertFalse(denied(out))
+                self.assertEqual(h.server.header("X-Principal-Claim"), "oid")
+
+    def test_the_rtg_sees_the_interceptor_version_in_the_user_agent(self):
+        from interceptor import __version__
+        with Harness() as h:
+            h.server.queue(200, {"decision": True, "token": "minted"})
+            h.run(mcp_event("srv___t", {}, headers=headers()))
+            self.assertEqual(h.server.header("User-Agent"), f"reva-agentcore-interceptor/{__version__}")
+
+    def test_the_default_claim_is_sent_too_and_the_callers_own_header_is_not_passed_on(self):
+        with Harness() as h:
+            h.server.queue(200, {"decision": True, "token": "minted"})
+            h.run(mcp_event("srv___t", {}, headers=headers(**{"X-Principal-Claim": "oid"})))
+            self.assertEqual(h.server.header("X-Principal-Claim"), "sub")
+
+    def test_no_claim_header_without_a_user_jwt(self):
+        with Harness() as h:
+            h.server.queue(200, {"decision": True, "token": "minted"})
+            h.run(mcp_event("srv___t", {}, headers=headers(authorization=False,
+                                                           **{"Txn-Token": "prior"})))
+            self.assertNotIn("x-principal-claim", [n.lower() for n in h.server.header_names()])
+
 
 class Enforcement(unittest.TestCase):
     def test_a_policy_deny_is_enforced(self):

@@ -766,7 +766,7 @@ Everything is an environment variable.
 | `REVA_PROMPT_KEY` | `userQuery` | name of the prompt field in `transmission` (older stores use `content`) |
 | `REVA_TIMEOUT_SECONDS`, `REVA_RETRIES`, `REVA_SAFETY_MARGIN_MS` | `15`, `1`, `2000` | per-attempt timeout, retries, time kept back from the Lambda's own deadline |
 | `REVA_USER_JWT_HEADER` | `Authorization` | request header that carries the user's JWT as `Bearer <token>` (the name and the scheme are matched without regard to case). Change it when `Authorization` holds a gateway key rather than the end-user JWT |
-| `REVA_USER_CLAIM` | `sub` | principal claim |
+| `REVA_USER_CLAIM` | `sub` | principal claim. In `api-token` mode it is always sent to the RTG as `X-Principal-Claim` (`sub` included) with the user's JWT, so the RTG reads the same claim and stores that user in the transaction token that later hops carry |
 | `REVA_ACTOR_CLAIM` | `act.sub` | JWT claim, as a dotted path, that names the agent acting for the user. `act.sub` is the current actor of an OAuth token exchange token (RFC 8693). When the user's token names an agent, the entry call is evaluated as that agent acting for the user |
 | `REVA_ACTOR_CLIENT_CLAIM` | off | JWT claim holding the OAuth client, such as `azp` or `client_id`, used to name the agent when the token has no `act`, unless it equals the user. Set it only on a gateway whose callers are all agents: a person's own app has a client too |
 | `REVA_GROUPS_CLAIM` | off | list claim → `UserGroup` parents |
